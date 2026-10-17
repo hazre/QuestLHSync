@@ -43,6 +43,7 @@
 #include "../driver/net.h"
 #include "../driver/sync.h"
 #include "monado/monado.h"
+#include "../driver/gravity.h"
 
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
@@ -509,6 +510,60 @@ struct Steady {
   std::map<std::string, Place> pend_;
 };
 
+// ---------------------------------------------------------------- gravity's receivers
+// The Watchman dongles as hidraw serials (HID_UNIQ): Gravity reads them for the accelerometers of the devices their
+// dongles are paired with (gravity.h). Needs Valve's udev rules (Steam installs them), as the SteamVR driver does.
+static std::vector<std::string> FindReceivers() {
+  namespace fs = std::filesystem;
+  std::map<std::string, std::string> out;  // serial -> node, sorted
+  std::error_code ec;
+  for (auto &e : fs::directory_iterator("/sys/class/hidraw", ec)) {
+    std::ifstream f(e.path() / "device" / "uevent");
+    std::string line, uniq;
+    bool valve = false;
+    while (std::getline(f, line)) {
+      if (line.rfind("HID_ID=", 0) == 0) {  // HID_ID=0003:000028DE:00002101: bus, vendor, product
+        size_t c = line.find(':');
+        if (c == std::string::npos || strtoul(line.c_str() + c + 1, nullptr, 16) != 0x28DE) break;
+        valve = true;
+      } else if (line.rfind("HID_UNIQ=", 0) == 0 && line.size() > 9) {
+        uniq = line.substr(9);
+      }
+    }
+    if (valve && !uniq.empty()) out.emplace(uniq, "/dev/" + e.path().filename().string());
+  }
+  std::vector<std::string> serials;
+  for (auto &kv : out) serials.push_back(kv.first);
+  return serials;
+}
+
+// One dongle pairs with one device, but nothing on disk says which: SteamVR's driver learns it from OpenVR's dongle
+// property, which an outside app has no equivalent of. With two or more tracked devices the pairing is a guess, so
+// level only when the pairing is unambiguous — one dongle, one tracked device — and say clearly when it isn't. On
+// hardware (ticket 05) this is where a correlation-based pairing would go, once proven.
+template <class Note>
+static void PairGravity(Gravity &grav, const std::vector<Dev> &devs, std::string &paired, Note note) {
+  std::vector<std::string> receivers = FindReceivers();
+  const Dev *dev = nullptr;
+  int dev_i = -1;
+  for (size_t i = 0; i < devs.size(); i++)
+    if (devs[i].lighthouse) {
+      if (dev) return;  // two or more tracked devices: can't tell theirs apart
+      dev = &devs[i];
+      dev_i = (int)i;
+    }
+  std::string want = dev && receivers.size() == 1 ? *receivers.begin() + " " + dev->serial : "";
+  if (want == paired) return;
+  paired = want;
+  if (!want.empty()) {
+    grav.SetDevice(dev_i, dev->serial, *receivers.begin());
+    note("levelling by gravity from " + dev->serial + " on dongle " + *receivers.begin());
+  } else {
+    note(Fmt("gravity off: %zu Watchman dongle(s) and this many tracked device(s) is ambiguous; check Valve's udev rules",
+             receivers.size()));
+  }
+}
+
 // ---------------------------------------------------------------- the runtime's manifest
 static std::string ManifestPath(const std::string &given) {
   if (!given.empty()) return given;
@@ -577,6 +632,8 @@ static void Engine(const Options &o) {
   cfg.per_headset = true;  // state.json per headset, as the driver
   Sync sync(cfg, [](const std::string &s) { Log(s); });
   HeadsetLink link(&sync, [](const std::string &s) { Log(s); }, [&](double t, const std::string &s) { sync.Rec(t, "%s", s.c_str()); });
+  Gravity grav(dir, [](const std::string &s) { Log(s); });  // live: its own thread reads the receivers
+  grav.SetRecord([&](double t, const std::string &s) { sync.Rec(t, "%s", s.c_str()); });
   link.SetMemory(dir + "/headset.txt");
   link.SetHosts(o.hosts);
   link.SetPreferred(o.preferred);
@@ -590,9 +647,10 @@ static void Engine(const Options &o) {
   Stations stations;
   Steady steady;
   time_t db_mtime = 0;
+  std::string grav_paired;  // gravity's pairing as last seen: "receiver device", empty until proven unambiguous
   Rig stage_off{}, lh_off{};   // reference space Stage's offset, the lighthouse tracking origin's
   std::set<uint32_t> lh_origins;
-  double next_connect = 0, last_tick = 0, last_db = 0, last_gen = 0, last_stage = 0, last_status = 0, last_dump = 0, last_pub = 0, last_ext = 0;
+  double next_connect = 0, last_tick = 0, last_db = 0, last_gen = 0, last_stage = 0, last_status = 0, last_dump = 0, last_pub = 0, last_ext = 0, last_grav = 0;
   bool said_wait = false, applied_any = false, recording = false, paused_ = false;
   Rig applied{};
   int cmd_seen = 0;
@@ -766,6 +824,7 @@ static void Engine(const Options &o) {
           }
         }
       }
+      PairGravity(grav, devs, grav_paired, note);  // each second: a dongle can appear on its own
     }
     if (now - last_stage >= 0.25) {
       last_stage = now;
@@ -818,7 +877,10 @@ static void Engine(const Options &o) {
         if (!dump) sync.OnHmdPose(now, g.q, g.p);
       } else {
         Rig raw = Inv(lh_off) * g;  // the lighthouse driver's own frame, whatever offset is applied now
-        if (!dump) sync.OnBodyPose(idx, now, raw.p);
+        if (!dump) {
+          sync.OnBodyPose(idx, now, raw.p);
+          grav.OnPose(idx, now, raw.p, raw.q);  // its accelerometer's turning, read against this pose
+        }
         if (dump && now - last_dump >= 1)
           Log(Fmt("  %s raw %.3f %.3f %.3f", d.serial.c_str(), raw.p.x, raw.p.y, raw.p.z));
       }
@@ -846,6 +908,14 @@ static void Engine(const Options &o) {
           else Log("couldn't set the lighthouse tracking origin's offset");
         }
       }
+    }
+    if (now - last_grav >= 1) {  // once a second, as the driver
+      last_grav = now;
+      Gravity::Ref ref;
+      ref.ok = sync.GravityFrame(ref.C, ref.turn, ref.key);
+      bool on;
+      M3 tilt;
+      if (grav.Step(ref, on, tilt)) sync.SetGravity(on, tilt);
     }
     if (now - last_status >= 15) {
       last_status = now;

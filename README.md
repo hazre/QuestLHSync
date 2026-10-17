@@ -185,7 +185,9 @@ window; `--dump` lists the devices, their tracking origins and poses without sol
 `~/.local/share/QuestLHSync` (`questlhsync-xr.log`). With SteamVR running, base
 station placement is averaged the way the SteamVR driver does it: an odd
 reading is absorbed, a repeated one moves the frame, and the frame survives
-restarts through `stations.json`.
+restarts through `stations.json`. With a tracker paired to its dongle as the
+only one of each, the reference frame is levelled by gravity from the tracker's
+accelerometer, as the SteamVR driver does with one or two stations.
 
 ## Uninstall
 

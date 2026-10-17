@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 (Station steadiness and the stations.json anchor) — levelling applies to the averaged frame.
 
-**Status:** ready-for-agent
+**Status:** done (code in; live decode proof in 05, replay proof in 04)?
 
 - [ ] Live dongles decode with receiver calibration applied
 - [ ] `replay_hid.py` reproduces the banked rest-motion-rest capture's leveling bit-for-bit
