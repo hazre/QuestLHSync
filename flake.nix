@@ -1,0 +1,49 @@
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+      forEach =
+        f:
+        nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
+    in
+    {
+      packages = forEach (pkgs: rec {
+        default = questlhsync-xr;
+        questlhsync-xr = pkgs.callPackage ./nix/package.nix {
+          src = self;
+        };
+        # SDL2, the OpenXR loader and libmonado copied into $out/lib, for AppImage packing and runtimes
+        # without them installed.
+        questlhsync-xr-bundled = pkgs.callPackage ./nix/package.nix {
+          src = self;
+          bundled = true;
+        };
+        # The SteamVR driver with the host's glibc (QLHS_HOST_BUILD): for a host SteamVR outside Valve's
+        # container. Release AppImages still build through scripts/ inside the sniper SDK image.
+        questlhsync-steamvr = pkgs.callPackage ./nix/driver.nix { src = self; };
+      });
+
+      devShells = forEach (pkgs: {
+        default = pkgs.mkShell {
+          inputsFrom = [ self.packages.${pkgs.system}.default ];
+          packages = with pkgs; [
+            gdb
+            clang-tools
+          ];
+        };
+      });
+
+      checks = forEach (pkgs: {
+        xr = self.packages.${pkgs.system}.questlhsync-xr;
+        steamvr = self.packages.${pkgs.system}.questlhsync-steamvr;
+      });
+
+      formatter = forEach (pkgs: pkgs.alejandra);
+    };
+}
