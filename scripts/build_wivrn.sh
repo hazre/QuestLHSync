@@ -12,7 +12,7 @@ stage() {  # in the container
   mkdir -p out
   g++ -O2 -std=c++17 -Wall -Wno-unused-function -pthread -static-libstdc++ -static-libgcc \
     -Ithird_party -Ithird_party/openxr -Ithird_party/stb $(pkg-config --cflags sdl2) \
-    src/xr/xr_main.cpp src/driver/sync.cpp src/driver/net.cpp $(pkg-config --libs sdl2) -ldl -Wl,-rpath,'$ORIGIN/../lib' -o out/questlhsync-xr
+    src/xr/xr_main.cpp src/driver/sync.cpp src/driver/net.cpp src/driver/gravity.cpp $(pkg-config --libs sdl2) -ldl -Wl,-rpath,'$ORIGIN/../lib' -o out/questlhsync-xr
   echo "built out/questlhsync-xr"
   mkdir -p "$APP/usr/lib" "$APP/usr/share/fonts" "$APP/usr/share/doc/fonts-dejavu"
   cp -L "$(ldconfig -p | awk '/libSDL2-2.0.so.0 .*x86-64/ {print $NF; exit}')" "$APP/usr/lib/libSDL2-2.0.so.0"

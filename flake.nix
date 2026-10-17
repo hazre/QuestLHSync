@@ -42,6 +42,11 @@
       checks = forEach (pkgs: {
         xr = self.packages.${pkgs.system}.questlhsync-xr;
         steamvr = self.packages.${pkgs.system}.questlhsync-steamvr;
+        # tests/test_station_steadiness.sh without a shell: the steadiness layer is header-only
+        steadiness = pkgs.runCommand "test-steadiness" {} ''
+          ${pkgs.gcc}/bin/c++ -O1 ${self}/src/tools/steadiness_test.cpp -I${self}/src -o steadiness_test
+          ./steadiness_test | tee $out
+        '';
       });
 
       formatter = forEach (pkgs: pkgs.alejandra);
