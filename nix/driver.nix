@@ -12,7 +12,9 @@ let
   releaseLine = lib.head (
     lib.filter (l: lib.hasPrefix "#define QLHS_RELEASE" l) (lib.splitString "\n" (builtins.readFile "${src}/src/common/qlhs_status.h"))
   );
-  version = lib.removeSuffix "\"" (lib.removePrefix "#define QLHS_RELEASE \"" releaseLine);
+  version = builtins.head (
+    builtins.match ''#define QLHS_RELEASE "([^"]+)".*'' releaseLine
+  );
 in
 stdenv.mkDerivation {
   pname = "questlhsync-steamvr";

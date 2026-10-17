@@ -17,7 +17,9 @@ let
   releaseLine = lib.head (
     lib.filter (l: lib.hasPrefix "#define QLHS_RELEASE" l) (lib.splitString "\n" (builtins.readFile "${src}/src/common/qlhs_status.h"))
   );
-  version = lib.removeSuffix "\"" (lib.removePrefix "#define QLHS_RELEASE \"" releaseLine);
+  version = builtins.head (
+    builtins.match ''#define QLHS_RELEASE "([^"]+)".*'' releaseLine
+  );
 in
 stdenv.mkDerivation {
   pname = "questlhsync-xr";
@@ -36,6 +38,7 @@ stdenv.mkDerivation {
     g++ -O2 -std=c++17 -Wall -Wno-unused-function -pthread -static-libstdc++ -static-libgcc \
       -Ithird_party -Ithird_party/openxr -Ithird_party/stb -I${lib.getDev SDL2}/include \
       src/xr/xr_main.cpp src/driver/sync.cpp src/driver/net.cpp src/driver/gravity.cpp \
+      -o questlhsync-xr \
       -ldl -L${lib.getLib SDL2}/lib -lSDL2
     echo built questlhsync-xr
   '';
