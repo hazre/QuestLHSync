@@ -182,7 +182,10 @@ Both the loader and libmonado are found at runtime: libmonado from the active ru
 once), start the app, then connect the headset: the app waits for it. The page's buttons pause the corrections and
 record a session. `--host IP` and `--headset SERIAL` as in the driver's settings; `--no-window` runs without the
 window; `--dump` lists the devices, their tracking origins and poses without solving. State and the log are in
-`~/.local/share/QuestLHSync` (`questlhsync-xr.log`). No base station averaging or gravity levelling yet.
+`~/.local/share/QuestLHSync` (`questlhsync-xr.log`). With SteamVR running, base
+station placement is averaged the way the SteamVR driver does it: an odd
+reading is absorbed, a repeated one moves the frame, and the frame survives
+restarts through `stations.json`.
 
 ## Uninstall
 

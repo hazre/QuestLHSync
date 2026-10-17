@@ -4,7 +4,7 @@
 
 **Blocked by:** None.
 
-**Status:** ready-for-agent
+**Status:** done (code in; the outlier/move test comes with 04's harness)
 
 - [ ] An outlier reading is absorbed; a repeated one moves the frame
 - [ ] `stations.json` is written and reloaded across app restarts
