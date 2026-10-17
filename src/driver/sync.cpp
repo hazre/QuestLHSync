@@ -106,7 +106,11 @@ bool Optics::Load(const std::string &json, std::string *err) {
   if (!JParse(json, root)) { if (err) *err = "calibration isn't JSON"; return false; }
   const JVal *kind = root.get("kind");
   if (kind && kind->t == JVal::Str && kind->s == "steam_frame") return LoadFrame(root, err);
-  const JVal *cams = root.get("CameraCalibration");
+  // A separate root key makes older PC drivers reject Galaxy XR profiles
+  // instead of silently interpreting [fx,fy,cx,cy] as Meta's [f,cx,cy].
+  bool gxr_sensor = kind && kind->t == JVal::Str && kind->s == "galaxy_xr_sensor";
+  bool gxr = gxr_sensor || (kind && kind->t == JVal::Str && kind->s == "galaxy_xr");
+  const JVal *cams = root.get(gxr ? "GxrCameraCalibration" : "CameraCalibration");
   if (!cams || cams->t != JVal::Arr) { if (err) *err = "no CameraCalibration"; return false; }
   CamCal out[kMaxCam];
   int n = 0;
@@ -129,6 +133,17 @@ bool Optics::Load(const std::string &json, std::string *err) {
       for (int q = 0; q < 3; q++) k.R.m[r][q] = T[r * 4 + q];
     k.t = {T[3], T[7], T[11]};
     k.f = k.fy = pc[0]; k.cx = pc[1]; k.cy = pc[2];
+    // Measured Galaxy XR intrinsics retain separate horizontal/vertical focal
+    // lengths. Keep Meta's existing three-coefficient Pinhole layout unchanged.
+    const JVal *projection_model = proj->get("Model");
+    if (projection_model && projection_model->t == JVal::Str && projection_model->s == "PinholeXY") {
+      if (pc.size() != 4 || !std::isfinite(pc[0]) || !std::isfinite(pc[1]) ||
+          !std::isfinite(pc[2]) || !std::isfinite(pc[3]) || pc[0] <= 0 || pc[1] <= 0) {
+        if (err) *err = "PinholeXY requires finite [fx, fy, cx, cy] with positive focal lengths";
+        return false;
+      }
+      k.f = pc[0]; k.fy = pc[1]; k.cx = pc[2]; k.cy = pc[3];
+    }
     for (int j = 0; j < 6; j++) k.k[j] = dc[j];
     k.p[0] = dc[6]; k.p[1] = dc[7];
     k.ir = sensor && sensor->t == JVal::Str && sensor->s == "OV7251" ? kIR : 1.0;
@@ -139,7 +154,8 @@ bool Optics::Load(const std::string &json, std::string *err) {
   for (int i = 0; i < kMaxCam; i++) cams_[i] = out[i];
   const JVal *dev = root.get("Device"), *type = dev ? dev->get("DeviceType") : nullptr;
   device_ = type && type->t == JVal::Str ? type->s : "";
-  exact_time_ = false;
+  headset_ = gxr ? kGalaxyXR : kQuest;
+  exact_time_ = gxr_sensor;  // Backend converted QVR sensor BOOTTIME to daemon MONOTONIC.
   return true;
 }
 
@@ -213,6 +229,7 @@ bool Optics::LoadFrame(const JVal &root, std::string *err) {
   for (int i = 0; i < kMaxCam; i++) cams_[i] = out[i];
   const JVal *model = dc->get("model_number");
   device_ = model && model->t == JVal::Str ? model->s : "Steam Frame";
+  headset_ = kFrame;
   exact_time_ = true;
   return true;
 }
@@ -445,6 +462,8 @@ void PoseHist::Add(double t, const Quat &q, V3 p) {
 void PoseHist::Break(const PoseS &a, const PoseS &b) {
   brk_t_ = b.t;
   brk_what_ = Fmt("%.2f s, %.0f cm, %.1f deg", b.t - a.t, norm(b.p - a.p) * 100, QuatDeg(a.q, b.q));
+  brk_gap_ = b.t - a.t;
+  brk_dy_ = b.p.y - a.p.y;
   brk_id_++;
 }
 
@@ -843,6 +862,8 @@ void Solver::Clear() {
   starved_ = false;
   amb_state_ = 0;
   kept_said_ = -1e18;
+  held_h_.clear();  // another headset, or a reference frame pinned anew: the height held means nothing now
+  held_t_ = -1e18;
 }
 
 void Solver::Add(double t, V3 o, V3 d, double gt, int cam, bool bright) {
@@ -1473,6 +1494,15 @@ bool Solver::Acquire(double now, X4 &best, int &bs, int &tight) {
   return true;
 }
 
+bool Solver::KeptHeight(double &h) const {
+  double best = 0;
+  int bin = 0;
+  for (auto &kv : held_h_)
+    if (kv.second > best) { best = kv.second; bin = kv.first; }
+  h = bin * kHeightBin;
+  return best >= kHeightKeep;
+}
+
 int Solver::ThinnedScore(const X4 &x, double now) {
   std::vector<std::string> keys;
   std::vector<V3> S, Z;
@@ -1595,10 +1625,23 @@ void Solver::CheckMirror(X4 &best, int &bs, const std::vector<V3> &S, const std:
 }
 
 // the HMD pose stream broke: the Quest's space may have changed under the older sightings (boundary reset)
-void Solver::PoseBreak(double t) {
+void Solver::PoseBreak(double t, double dy) {
   brk_ = since_ = std::max(since_, t);
   last_acq_ = -1e18;
   has_acq_x_ = false;
+  // the headset space moved up dy (a floor set anew): the fit's height goes with it; by an unknown height (NAN), the
+  // height held means nothing now
+  if (std::isnan(dy)) {
+    held_h_.clear();
+    held_t_ = -1e18;
+    return;
+  }
+  int d = (int)std::lround(dy / kHeightBin);
+  if (d) {
+    std::map<int, double> h;
+    for (auto &kv : held_h_) h[kv.first + d] = kv.second;
+    held_h_.swap(h);
+  }
 }
 
 // ================================================================ station identity
@@ -2168,6 +2211,11 @@ StepStat Solver::Step(double /*now*/) {
     for (auto &kv : st.per) c.push_back(kv.second);
     locked = Score(c) >= 10;
   }
+  if (has_x_ && locked && st.cond) {  // the height the fit holds, by time
+    double dt = std::min(now - held_t_, 2.0);
+    if (dt > 0) held_h_[(int)std::lround(x_[2] / kHeightBin)] += dt;
+  }
+  held_t_ = now;
   if (now - last_acq_ > (locked ? 10 : 3)) {
     last_acq_ = now;
     X4 xa;
@@ -2186,7 +2234,22 @@ StepStat Solver::Step(double /*now*/) {
       int fav = far ? BodyFavours(xa, x_, dn, dc, how) : 0;
       int need = far && !fav ? 2 * ACQ : ACQ;
       bool enough = sa >= k * need || tight >= k * TIGHT_N || (acq_forced_ && sa >= k * ACQ / 2);
-      if (!enough || !(sa > 2 * cur + 5 || acq_forced_)) {
+      // The height decides first: a candidate off the kept height doesn't take over without the worn devices for it
+      // (lamps line up with a wrong alignment at any height; a head that sat still leaves the held fit's thinned
+      // support a handful), and if a wrong fit got in, one at the kept height takes it back on plain support
+      double hk = 0;
+      bool kept = KeptHeight(hk);
+      bool off_a = kept && std::fabs(xa[2] - hk) > kHeightTol, off_c = kept && has_x_ && std::fabs(x_[2] - hk) > kHeightTol;
+      bool back = off_c && !off_a;
+      bool wins = back ? (sa >= k * ACQ || tight >= k * TIGHT_N) && sa > 2 * cur + 5
+                       : enough && (sa > 2 * cur + 5 || acq_forced_);
+      if (!wins) {
+      } else if (off_a && fav != 1) {
+        if (now - kept_said_ > 60) {
+          kept_said_ = now;
+          log_(Fmt("acquisition: yaw %+.1f deg (support %d, was %d) would fit as well, but at %.2f m high against the "
+                   "%.2f m the fit has held: the current fit stays", xa[0] * kDeg, sa, cur, xa[2], hk));
+        }
       } else if (fav == 2) {
         if (now - kept_said_ > 60) {
           kept_said_ = now;
@@ -2194,8 +2257,9 @@ StepStat Solver::Step(double /*now*/) {
                    xa[0] * kDeg, sa, cur, how.c_str()));
         }
       } else {
-        log_(Fmt("acquired: yaw %+.2f deg t [%.3f %.3f %.3f] support %d (%d within %.1f deg, was %d)%s", xa[0] * kDeg, xa[1],
-                 xa[2], xa[3], sa, tight, TIGHT_DEG, cur, acq_forced_ ? ", by the mirror check" : ""));
+        log_(Fmt("acquired: yaw %+.2f deg t [%.3f %.3f %.3f] support %d (%d within %.1f deg, was %d)%s%s", xa[0] * kDeg,
+                 xa[1], xa[2], xa[3], sa, tight, TIGHT_DEG, cur, acq_forced_ ? ", by the mirror check" : "",
+                 back ? ", back at the height the fit has held" : ""));
         Reset(xa);
         since_ = brk_;
       }
@@ -2715,9 +2779,9 @@ bool Sync::SetCalibration(const std::string &json, std::string *err) {
   have_optics_ = true;
   std::string left_out = optics_.Unused();
   if (!left_out.empty()) log_("cameras " + left_out + " left out: they look down, the base stations hang above");
-  // a Quest's frame period is one of two, the Frame's is learned from its frames
-  grid_quest_ = !optics_.exact_time() && !cfg_.learn_grid;
-  solver_.SetDimDots(optics_.exact_time());  // the Steam Frame (Optics::LoadFrame)
+  // a Quest's frame period is one of two, the other headsets' are learned from their frames
+  grid_quest_ = optics_.headset() == Optics::kQuest && !cfg_.learn_grid;
+  solver_.SetDimDots(optics_.headset() == Optics::kFrame);
   grid_ = FrameGrid(grid_quest_);
   grid_logged_.clear();
   return true;
@@ -2976,8 +3040,8 @@ void Sync::OnLine(double pc, const char *line) {
   double hs = tus / 1e6;
   if (cfg_.arrival_clock) clock_.AddArrival(pc, hs);
   double lag = 0;
-  // the Frame stamps its frames itself; the Quest's are when lhsight found them, the grid takes the poll lag off. On
-  // the Frame the grid still learns the frame period, for the channel check
+  // the Frame stamps its frames itself, and so does a Galaxy XR with sensor stamps; the Quest's are when lhsight found
+  // them, the grid takes the poll lag off. With exact times the grid still learns the frame period, for the channel check
   bool grid_lag = nb >= 0 && grid_.Lag(cam, hs, lag);
   if (optics_.exact_time()) lag = 0;
   bool have_lag = nb >= 0 && (optics_.exact_time() || grid_lag);
@@ -3351,7 +3415,12 @@ Transform Sync::Tick(double now) {
     if (b != brk_seen_) {
       brk_seen_ = b;
       broke = true;
-      solver_.PoseBreak(poses_.brk_t());
+      // a jump from one pose to the next is the headset space moving, up by the head's jump; after a gap the head
+      // may have moved itself (stood up) and the floor may have been set anew (the boundary redone while the poses
+      // stopped): how far the headset space moved up is unknown
+      double gap, dy;
+      poses_.brk_jump(gap, dy);
+      solver_.PoseBreak(poses_.brk_t(), gap < kBrkJumpGap ? dy : NAN);
       log_("HMD pose break (" + poses_.brk_what() + "): older sightings dropped, acquiring");
     }
     std::map<std::string, std::pair<V3, M3>> raw;
