@@ -58,6 +58,23 @@ class Gravity {
   void OnImu(const std::string &receiver, double arrival, uint32_t tick, const int16_t a[3], const int16_t g[3]);
   void Process(double now);  // the worker's round: windows, the device clocks, the fit
 
+  // test seams (tools/gravity_test.cpp, the live reader and the replay share all of these):
+  // DecodeWatchman decodes a report (0x23 one Watchman packet, 0x24 two, the second at +30; the 0x80 IMU sample
+  // first), returning the packets' samples in order. ParseCalibJson parses a device's config.json (its head/imu
+  // axes and accelerometer bias/scale; without factory bias/scale it fails, as LoadConfig does). ReplayHidBin reads
+  // a capture in capture_hid.py's framing (mono_ns u64 LE + len u16 LE + raw report, receivers untagged) and
+  // replays each decoded sample through fn, streams numbered by device-clock continuity (wrap-safe tick distance
+  // under ~1 s), arrival in seconds from the file's first record. SetConfigDir overrides the SteamVR folder.
+  static int DecodeWatchman(const unsigned char *r, size_t n, uint32_t ticks[2], int16_t v[2][6]);
+  struct ImuCalib {
+    M3 head_imu;
+    V3 r_head, bias{0, 0, 0}, scale{1, 1, 1};
+  };
+  static bool ParseCalibJson(const std::string &text, ImuCalib &out);
+  using ReplayFn = std::function<void(int stream, double arrival, uint32_t tick, const int16_t a[3], const int16_t g[3])>;
+  static bool ReplayHidBin(const std::string &path, const ReplayFn &fn);
+  void SetConfigDir(const std::string &dir) { config_dir_ = dir; }
+
  private:
   struct ImuS { double arr; int64_t tick; float a[3], g[3]; };
   struct PoseS { double t; V3 p; Quat q; };

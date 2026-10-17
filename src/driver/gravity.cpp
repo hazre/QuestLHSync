@@ -225,23 +225,38 @@ void Gravity::OnImu(const std::string &receiver, double arrival, uint32_t tick, 
   imu_in_[receiver].push_back(s);
 }
 
-bool Gravity::LoadConfig(Dev &d) {
-  std::string lower = d.serial, text;
-  for (char &c : lower) c = (char)tolower((unsigned char)c);
+// A device's config.json: its head/imu axes and accelerometer bias/scale. Without the factory bias/scale it fails,
+// and the device stays unused (LoadConfig): a config we can't trust must not level the frame.
+bool Gravity::ParseCalibJson(const std::string &text, ImuCalib &out) {
   JVal root;
   M3 Rti, Rth;
   V3 pti, pth;
+  V3 bias{0, 0, 0}, scale{1, 1, 1};
   const JVal *imu = nullptr;
-  if (config_dir_.empty() ||
-      !ReadText((std::filesystem::path(config_dir_) / "lighthouse" / lower / "config.json").string(), text) ||
-      !JParse(text, root) || !(imu = root.get("imu")) || !Axes(imu, Rti, pti) || !Axes(root.get("head"), Rth, pth) ||
-      !Vec(imu->get("acc_bias"), d.bias) || !Vec(imu->get("acc_scale"), d.scale)) {
+  if (text.empty() || !JParse(text, root) || !(imu = root.get("imu")) || !Axes(imu, Rti, pti) ||
+      !Axes(root.get("head"), Rth, pth) || !Vec(imu->get("acc_bias"), bias) || !Vec(imu->get("acc_scale"), scale))
+    return false;
+  out.head_imu = T(Rth) * Rti;  // head <- tracking <- IMU
+  out.r_head = T(Rth) * (pti - pth);
+  out.bias = bias;
+  out.scale = scale;
+  return true;
+}
+
+bool Gravity::LoadConfig(Dev &d) {
+  std::string lower = d.serial, text;
+  for (char &c : lower) c = (char)tolower((unsigned char)c);
+  std::filesystem::path path = std::filesystem::path(config_dir_) / "lighthouse" / lower / "config.json";
+  ImuCalib cal;
+  if (config_dir_.empty() || !ReadText(path.string(), text) || !ParseCalibJson(text, cal)) {
     d.cfg = -1;
     log_(Fmt("gravity: no IMU calibration for %s in SteamVR's config folder: not used", d.serial.c_str()));
     return false;
   }
-  d.head_imu = T(Rth) * Rti;  // head <- tracking <- IMU
-  d.r_head = T(Rth) * (pti - pth);
+  d.head_imu = cal.head_imu;
+  d.r_head = cal.r_head;
+  d.bias = cal.bias;
+  d.scale = cal.scale;
   d.cfg = 1;
   return true;
 }
@@ -308,19 +323,11 @@ std::vector<std::string> Gravity::FindPaths(const std::string &receiver) {
 void Gravity::ReadLoop(std::string receiver, Reader *rd) {
   auto report = [&](const unsigned char *r, size_t n) {
     double t = QpcNow();
-    if (n < 2 || (r[0] != 0x23 && r[0] != 0x24)) return;
-    for (size_t off : {size_t(1), size_t(30)}) {
-      if (off == 30 && r[0] != 0x24) break;
-      if (off + 3 > n) break;
-      const unsigned char *p = r + off;
-      size_t size = p[1];
-      if (size < 15 || off + 3 + size - 1 > n) continue;
-      const unsigned char *pay = p + 3;
-      if (!(pay[0] & 0x80)) continue;
-      int16_t v[6];
-      for (int i = 0; i < 6; i++) v[i] = (int16_t)(pay[2 + 2 * i] | (pay[3 + 2 * i] << 8));
-      uint32_t tick = (uint32_t)p[0] << 24 | (uint32_t)p[2] << 16 | (uint32_t)pay[1] << 8;
-      OnImu(receiver, t, tick, v, v + 3);
+    uint32_t ticks[2];
+    int16_t v[2][6];
+    int k = DecodeWatchman(r, n, ticks, v);
+    for (int i = 0; i < k; i++) {
+      OnImu(receiver, t, ticks[i], v[i], v[i] + 3);
       rd->n++;
     }
   };
@@ -373,6 +380,68 @@ void Gravity::ReadLoop(std::string receiver, Reader *rd) {
   for (auto &f : fds) close(f.fd);
 #endif
   rd->done = true;
+}
+
+int Gravity::DecodeWatchman(const unsigned char *r, size_t n, uint32_t ticks[2], int16_t v[2][6]) {
+  if (n < 2 || (r[0] != 0x23 && r[0] != 0x24)) return 0;
+  int k = 0;  // the packets decoded so far, in report order
+  for (size_t off : {size_t(1), size_t(30)}) {
+    if (off == 30 && r[0] != 0x24) break;
+    if (off + 3 > n) break;
+    const unsigned char *p = r + off;
+    size_t size = p[1];
+    if (size < 15 || off + 3 + size - 1 > n) continue;
+    const unsigned char *pay = p + 3;
+    if (!(pay[0] & 0x80)) continue;
+    for (int i = 0; i < 6; i++) v[k][i] = (int16_t)(pay[2 + 2 * i] | (pay[3 + 2 * i] << 8));
+    ticks[k] = (uint32_t)p[0] << 24 | (uint32_t)p[2] << 16 | (uint32_t)pay[1] << 8;
+    k++;
+  }
+  return k;
+}
+
+// a stream's samples run ~150-250 Hz, its 24-bit 48 MHz tick in between; this far apart counts as a clock change
+// (a new device on the receiver, a clock restart), not a gap to bridge
+constexpr uint32_t kStreamGap = 480000;  // 10 ms of sample spacing is only this far
+
+bool Gravity::ReplayHidBin(const std::string &path, const ReplayFn &fn) {
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f) return false;
+  unsigned char r[512], hdr[10];
+  std::map<int, uint32_t> last;  // stream -> its newest tick
+  uint64_t t0 = 0;
+  bool have_t0 = false;
+  while (fread(hdr, 1, sizeof hdr, f) == sizeof hdr) {
+    uint64_t mono;
+    uint16_t len;
+    memcpy(&mono, hdr, 8);
+    memcpy(&len, hdr + 8, 2);
+    if (len < 2 || len > sizeof r || fread(r, 1, len, f) != len) break;  // torn record: nothing after is trustworthy
+    if (!have_t0) {
+      t0 = mono;
+      have_t0 = true;
+    }
+    uint32_t ticks[2];
+    int16_t v[2][6];
+    int k = DecodeWatchman(r, len, ticks, v);
+    for (int i = 0; i < k; i++) {
+      uint32_t tick = ticks[i];
+      int stream = -1;
+      uint32_t best = UINT32_MAX;
+      for (auto &kv : last) {
+        uint32_t d = (tick - kv.second) & 0xFFFFFF;  // a 24-bit clock, forward only
+        if (d > 0 && d <= kStreamGap && d < best) {
+          best = d;
+          stream = kv.first;
+        }
+      }
+      if (stream < 0) stream = (int)last.size();
+      last[stream] = tick;
+      fn(stream, (double)(mono - t0) * 1e-9, tick, v[i], v[i] + 3);
+    }
+  }
+  fclose(f);
+  return have_t0;
 }
 
 void Gravity::Worker() {

@@ -47,6 +47,12 @@
           ${pkgs.gcc}/bin/c++ -O1 ${self}/src/tools/steadiness_test.cpp -I${self}/src -o steadiness_test
           ./steadiness_test | tee $out
         '';
+        # the offline gravity harness: green with "skip" lines while the banked fixtures are absent (docs/fixtures.md)
+        gravity = pkgs.runCommand "test-gravity" {} ''
+          ${pkgs.gcc}/bin/c++ -O1 ${self}/src/tools/gravity_test.cpp ${self}/src/driver/gravity.cpp \
+            ${self}/src/driver/sync.cpp ${self}/src/driver/net.cpp -I${self}/src -ldl -pthread -o grav
+          ./grav | tee $out
+        '';
       });
 
       formatter = forEach (pkgs: pkgs.alejandra);
