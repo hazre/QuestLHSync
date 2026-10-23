@@ -324,7 +324,13 @@ bool HeadsetLink::Discover(std::vector<Found> &out) {
   setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char *)&on, sizeof on);
   sockaddr_in any{};
   any.sin_family = AF_INET;
-  bind(s, (sockaddr *)&any, sizeof any);
+  // the discovery port, so a host firewall can let the replies to the query's source port in (the headset answers the
+  // address the query came from); an ephemeral port is unnameable in a firewall's allow list
+  any.sin_port = htons(kUdpPort);
+  if (bind(s, (sockaddr *)&any, sizeof any)) {
+    any.sin_port = 0;  // held by another instance: carry on ephemeral, without the firewall's help
+    bind(s, (sockaddr *)&any, sizeof any);
+  }
   std::vector<sockaddr_in> dst = Broadcasts();
   sockaddr_in all{};
   all.sin_family = AF_INET;
