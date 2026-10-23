@@ -44,8 +44,9 @@ installer — is inherited untouched; we only add the missing pieces.
 
 ## Implementation Decisions
 
-- Base is `linux-support` merged with master v1.25 (the fit-height-hold
-  solver), following the branch's own "Synced with master" convention.
+- Base is `linux-support` merged with master v1.26 (multi-headset selection
+  and per-headset memory), following the branch's own "Synced with master"
+  convention.
 - The app keeps upstream's architecture: `net.cpp` + `sync.cpp` on a worker
   thread, poses over `XR_MNDX_xdev_space`, stations from SteamVR's
   `lighthousedb.json`, offset applied through libmonado. No transport rewrite:
