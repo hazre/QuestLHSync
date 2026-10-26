@@ -45,6 +45,21 @@ stdenv.mkDerivation {
 
   installPhase = ''
     install -Dm555 questlhsync-xr $out/bin/questlhsync-xr
+
+    # WiVRn's launcher lists entries whose Categories contain X-WiVRn-VR and execs Exec from its own
+    # environment, so pin the store path instead of relying on the app being in the server's PATH.
+    install -d $out/share/applications $out/share/icons/hicolor/256x256/apps
+    cat > $out/share/applications/questlhsync-xr.desktop <<EOF
+    [Desktop Entry]
+    Type=Application
+    Name=QuestLHSync for WiVRn
+    Comment=Aligns lighthouse trackers to a Steam Frame or Quest under WiVRn/Monado
+    Exec=$out/bin/questlhsync-xr
+    Icon=questlhsync-xr
+    Categories=Utility;X-WiVRn-VR;
+    Terminal=false
+    EOF
+
     ${lib.optionalString bundled ''
       mkdir -p $out/lib
       for l in ${lib.getLib SDL2}/lib/libSDL2*${stdenv.hostPlatform.extensions.sharedLibrary} \
@@ -60,6 +75,9 @@ stdenv.mkDerivation {
     patchelf --set-rpath "$rpath" $out/bin/questlhsync-xr
     wrapProgram $out/bin/questlhsync-xr \
       --set QLHS_FONT_DIR ${dejavu_fonts}/share/fonts
+    ${lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
+      $out/bin/questlhsync-xr --icon $out/share/icons/hicolor/256x256/apps/questlhsync-xr.png
+    ''}
   '';
 
   meta = with lib; {
