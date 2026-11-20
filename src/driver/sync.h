@@ -113,6 +113,21 @@ constexpr double kBodyNear = 1.0, kBodyGap = 1.0;  // m
 // ... or their motion does (Sync::BodyMotion): when the head went kBodyMoved, and they follow it one way by kBodyCorr
 // and the other way not (a fit and its mirror move them opposite ways)
 constexpr double kBodyMoved = 2.0, kBodyCorr = 0.2;  // m, correlation
+// ... and their places do: the nearest worn or held device within kBodyFar of the head at kBodyShare of the moments
+// since the last pose break, or the fit is no fit (a true fit kept it at 0.16 m at the 90th percentile; five relabelled
+// fits put it 1.8-3.8 m off). The devices tell once the head has gone kBodyPath since that break: standing about one
+// place, a fit turned about it keeps them near the head too
+constexpr double kBodyFar = 0.6, kBodyShare = 0.8, kBodyPath = 2.0;  // m, share, m
+constexpr int kBodyMinBins = 20;  // 0.1 s moments with a device and a head pose, else the devices don't tell
+// ... and their steps tell the turn itself: a fit turned by e from the true one turns their steps by e against the
+// head's, wherever the head turns about (a recording: hip and feet gave the true turn within 1-5 deg from 8 s of
+// walking). Once their steps follow the head's that consistently (kBodyCoh), a fit more than kBodyTurn off is no fit
+constexpr double kBodyCoh = 0.6, kBodyTurn = 15.0;  // resultant share, deg
+// a mirror flip only the motion correlation backs waits kFlipWait s for the next check to find the same one: with two
+// stations the two fits' correlations are exact opposites, so the noise floor always names a winner
+constexpr double kFlipWait = 45.0, kFlipNearDeg = 5.0, kFlipNearM = 1.0;  // s, deg, m
+// the worn or held devices at one moment: the head (Quest frame) and the devices (reference frame, levelled)
+struct BodyBin { V3 head; std::vector<V3> dev; };
 // the height offset: both spaces stand on the floor, so a moved headset space turns and slides but keeps its height
 // (sessions with several moves: 2.06-2.23 m; wrong fits that lamps held: 0.75-1.74 m). How long the fit held each
 // height (kHeightBin steps) while locked and pinned is kept; from kHeightKeep s on the most-held one, a candidate more
@@ -322,6 +337,12 @@ class Solver {
   // how far the head went meanwhile (m); NaN without motion
   using MotionFn = std::function<double(const X4 &, double &)>;
   void SetMotion(MotionFn f) { motion_ = std::move(f); }
+  // the worn or held devices and the head at 0.1 s moments since the last pose break (BodyBin)
+  using BodyBinsFn = std::function<std::vector<BodyBin>()>;
+  void SetBodyBins(BodyBinsFn f) { body_bins_ = std::move(f); }
+  // the turn (rad) taking their steps onto the head's, and how consistently (0-1), NAN when they don't tell
+  using BodyTurnFn = std::function<double(double &)>;
+  void SetBodyTurn(BodyTurnFn f) { body_turn_ = std::move(f); }
   void Reset(const X4 &x);
   void Clear();  // forgets the sightings, the alignment and what hung on them; the stations stay (Sync::ForceRecalibrate)
   // g: the frame's time on the headset's clock (NaN until the frame grid is known)
@@ -400,6 +421,8 @@ class Solver {
   int resets_ = 0;
   BodyFn body_;
   MotionFn motion_;
+  BodyBinsFn body_bins_;
+  BodyTurnFn body_turn_;
   bool acq_forced_ = false;  // the last acquisition overruled the current fit by the mirror check
   bool acq_dim_ = false;     // ... was found on dim rays too (Bright): it needs twice the support
   std::atomic<bool> starved_{false};  // the recent rays are under 5% bright, of 200 or more (see Bright)
@@ -414,6 +437,9 @@ class Solver {
   double DimGate() const { return starved_ ? INLIER : -1; }
   int amb_state_ = 0;        // the mirror check's last outcome, logged when it changes
   double kept_said_ = -1e18;  // the last log of a far acquisition the worn devices turned down
+  int flip_votes_ = 0;        // consecutive mirror checks for the same motion-only flip
+  X4 flip_x_{};               // ... at this candidate
+  double flip_at_ = -1e18;    // ... the last of them
   std::map<int, double> held_h_;  // s the fit held each height (kHeightBin steps), locked and pinned
   double held_t_ = -1e18;         // the Step that last added to it
   bool KeptHeight(double &h) const;  // the most-held height, once held kHeightKeep s
@@ -438,8 +464,19 @@ class Solver {
   bool Acquire(double now, X4 &best, int &bs, int &tight);
   int ThinnedScore(const X4 &x, double now);
   // 1: the lighthouse devices worn or held say a, 2: b, 0: they don't tell (da, db: their distance from the head, m;
-  // how: what told)
-  int BodyFavours(const X4 &a, const X4 &b, double &da, double &db, std::string &how) const;
+  // how: what told; src: 1 their motion, 2 their place, 3 both)
+  int BodyFavours(const X4 &a, const X4 &b, double &da, double &db, std::string &how, int *src = nullptr) const;
+  // the turn the devices' steps tell, if one fit is within kBodyTurn of it and the other isn't (kBodyCoh coherent)
+  int TurnFavours(const X4 &a, const X4 &b, std::string &how) const;
+  // the nearest worn or held device's place at the kBodyShare quantile, NAN when they don't tell yet
+  static double BodyFar(const X4 &x, const std::vector<BodyBin> &b);
+  static bool BodyTells(const std::vector<BodyBin> &b);
+  static bool BodyAllows(const X4 &x, const std::vector<BodyBin> &b) {
+    double d = BodyFar(x, b);
+    return !std::isfinite(d) || d <= kBodyFar;
+  }
+  // a motion-only flip seen once: true when the last check found the same one within kFlipWait s
+  bool FlipSeconded(const X4 &m, double now);
   void CheckMirror(X4 &best, int &bs, const std::vector<V3> &S, const std::vector<V3> &Z, const Rays &r, const Rays &t,
                    double now);
   void CheckIdentity(double now, const std::vector<std::string> &keys, const std::vector<V3> &S, const std::vector<V3> &Z);
@@ -600,6 +637,8 @@ class Sync {
   std::map<int, double> body_last_;
   double BodyDist(const X4 &x);
   double BodyMotion(const X4 &x, double &moved);
+  std::vector<BodyBin> BodyBins();  // the devices and the head at 0.1 s moments since the last pose break
+  double BodyTurn(double &coh);     // the turn (rad) taking the devices' steps onto the head's, and its coherence
 
   void LoadState();
   // state.json lives in headsets/<model>-<serial hash>/ once the headset is known (before that, and for the tools,

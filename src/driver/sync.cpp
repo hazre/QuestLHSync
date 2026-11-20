@@ -844,6 +844,7 @@ void Solver::Reset(const X4 &x) {
   x_ = x; has_x_ = true;
   resets_++;
   anchor_ = x; has_anchor_ = true;
+  flip_votes_ = 0;
   id_said_.clear();
   last_id_ = -1e18;  // a new alignment: its stations' rotors are checked at the next step
 }
@@ -860,6 +861,7 @@ void Solver::Clear() {
   has_stat_ = false;
   acq_forced_ = acq_dim_ = false;
   starved_ = false;
+  flip_votes_ = 0;
   dot_ = dot_said_ = 0;
   amb_state_ = 0;
   kept_said_ = -1e18;
@@ -1557,8 +1559,9 @@ static std::string Meters(double d) { return std::isfinite(d) ? Fmt("%.1f m", d)
 
 // Their motion first: worn or held, they go where the head goes, and a fit and its mirror (turned 180 deg) move them
 // opposite ways, wherever one stands and whatever lies about. Then how near the head they stay.
-int Solver::BodyFavours(const X4 &a, const X4 &b, double &da, double &db, std::string &how) const {
+int Solver::BodyFavours(const X4 &a, const X4 &b, double &da, double &db, std::string &how, int *src) const {
   how.clear();
+  if (src) *src = 0;
   da = body_ ? body_(a) : NAN;
   db = body_ ? body_(b) : NAN;
   double moved = 0, ma = motion_ ? motion_(a, moved) : NAN, mb = motion_ ? motion_(b, moved) : NAN;
@@ -1584,7 +1587,60 @@ int Solver::BodyFavours(const X4 &a, const X4 &b, double &da, double &db, std::s
     return 0;
   }
   how = by_motion ? how_motion : how_place;
+  if (src) *src = by_motion && by_place ? 3 : by_motion ? 1 : by_place ? 2 : 0;
   return by_motion ? by_motion : by_place;
+}
+
+// The turn the devices' steps tell: a fit turned from the true one turns their steps against the head's by the same
+// angle, wherever the head turns about. A closed-form yaw, not a correlation: with two stations the two fits' motion
+// correlations are exact opposites, so noise always names a winner; the turn's coherence does not.
+int Solver::TurnFavours(const X4 &a, const X4 &b, std::string &how) const {
+  double coh = 0, turn = body_turn_ ? body_turn_(coh) : NAN;
+  if (!std::isfinite(turn) || coh < kBodyCoh) return 0;
+  double ea = std::fabs(Wrap(a[0] - turn)) * kDeg, eb = std::fabs(Wrap(b[0] - turn)) * kDeg;
+  bool oka = ea <= kBodyTurn, okb = eb <= kBodyTurn;
+  if (oka == okb) return 0;
+  how = Fmt("the lighthouse devices worn or held step as the head does, turned by %+.1f deg (one fit %.1f deg off it, "
+            "the other %.1f, at %.2f consistent)", turn * kDeg, oka ? ea : eb, oka ? eb : ea, coh);
+  return oka ? 1 : 2;
+}
+
+bool Solver::BodyTells(const std::vector<BodyBin> &b) {
+  if (b.size() < (size_t)kBodyMinBins) return false;
+  double path = 0;
+  for (size_t i = 1; i < b.size(); i++)
+    path += std::hypot(b[i].head.x - b[i - 1].head.x, b[i].head.z - b[i - 1].head.z);
+  return path >= kBodyPath;
+}
+
+// the nearest worn or held device's distance from the head at the kBodyShare quantile, were x the alignment
+double Solver::BodyFar(const X4 &x, const std::vector<BodyBin> &b) {
+  if (!BodyTells(b)) return NAN;
+  double c = std::cos(x[0]), s = std::sin(x[0]);
+  std::vector<double> d;
+  d.reserve(b.size());
+  for (const BodyBin &e : b) {
+    double m = kInf;
+    for (const V3 &p : e.dev) {
+      V3 q = RyMul(c, s, p) + V3{x[1], x[2], x[3]};
+      m = std::min(m, std::hypot(q.x - e.head.x, q.z - e.head.z));
+    }
+    d.push_back(m);
+  }
+  size_t k = std::min(d.size() - 1, (size_t)(kBodyShare * d.size()));
+  std::nth_element(d.begin(), d.begin() + k, d.end());
+  return d[k];
+}
+
+bool Solver::FlipSeconded(const X4 &m, double now) {
+  bool same = flip_votes_ > 0 && now >= flip_at_ && now - flip_at_ <= kFlipWait &&
+              std::fabs(Wrap(m[0] - flip_x_[0])) * kDeg <= kFlipNearDeg &&
+              std::hypot(m[1] - flip_x_[1], m[3] - flip_x_[3]) <= kFlipNearM &&
+              std::fabs(m[2] - flip_x_[2]) <= kFlipNearM;
+  flip_x_ = m;
+  flip_at_ = now;
+  flip_votes_ = same ? flip_votes_ + 1 : 1;
+  return flip_votes_ >= 2;
 }
 
 // Two stations facing each other at about the same height look the same with their places swapped: the fit turned
@@ -1617,22 +1673,54 @@ void Solver::CheckMirror(X4 &best, int &bs, const std::vector<V3> &S, const std:
   // thinned support is a small, noisy count: within a factor 2 the two are a tie
   if (sm * 2 < bs) { amb_state_ = 0; return; }  // clearly worse: not ambiguous
   if (bs * 2 < sm) { amb_state_ = 0; best = m; bs = sm; return; }
-  double db, dm;
+  double db = body_ ? body_(best) : NAN, dm = body_ ? body_(m) : NAN;
   std::string how;
-  int fav = BodyFavours(best, m, db, dm, how);
+  int src = 0;  // 1 the devices' steps, 2 their place, 3 the motion correlation alone, 4 motion and place
+  // The devices' own evidence, strongest first: the turn their steps imply (a closed-form yaw), then where they stay
+  // (a true fit keeps the worn ones within a hand's reach), then how their motion correlates (with two stations the two
+  // fits' correlations are exact opposites, so the noise floor always names a winner: a flip on that alone waits).
+  int fav = TurnFavours(best, m, how);
+  if (fav) src = 1;
+  if (!fav && body_bins_) {
+    std::vector<BodyBin> bins = body_bins_();
+    if (BodyTells(bins)) {
+      bool ok_best = BodyAllows(best, bins), ok_m = BodyAllows(m, bins);
+      if (ok_best != ok_m) {
+        fav = ok_best ? 1 : 2;
+        src = 2;
+        how = Fmt("the lighthouse devices worn or held stay within %.2f m of the head one way, %.2f m the other",
+                  BodyFar(ok_best ? best : m, bins), BodyFar(ok_best ? m : best, bins));
+      }
+    }
+  }
+  if (!fav) {
+    int bsrc = 0;
+    fav = BodyFavours(best, m, db, dm, how, &bsrc);
+    src = bsrc ? (bsrc == 3 ? 4 : 3) : 0;
+  }
   bool pick_m = false;
   int state;
   std::string why;
   if (fav) {
-    pick_m = fav == 2;
-    state = pick_m ? 1 : 2;
-    why = how + (pick_m ? ": the mirror" : ": the fit");
+    bool flip = fav == 2;
+    bool trusted = src == 1 || src == 2 || src == 4;
+    if (flip && !trusted && !FlipSeconded(m, now)) {
+      state = 7;
+      why = how + ": the mirror waits for the next check to agree";
+    } else {
+      pick_m = flip;
+      state = flip ? 1 : 2;
+      why = how + (flip ? ": the mirror" : ": the fit");
+      flip_votes_ = 0;
+    }
   } else if (has_x_) {
+    flip_votes_ = 0;
     pick_m = Apart(m, x_, S) < Apart(best, x_, S);
     state = how.empty() ? 3 : 5;
     why = (how.empty() ? std::string("no lighthouse device near the head tells them apart") : how) +
           ": the current fit stays";
   } else {
+    flip_votes_ = 0;
     state = how.empty() ? 4 : 6;
     why = (how.empty() ? std::string("no lighthouse device near the head tells them apart") : how) +
           ": wear or hold one";
@@ -2729,6 +2817,8 @@ Sync::Sync(SyncConfig cfg, LogFn log)
   if (cfg_.arrival_clock) expo_ = kExpoArrival;
   solver_.SetBody([this](const X4 &x) { return BodyDist(x); });
   solver_.SetMotion([this](const X4 &x, double &moved) { return BodyMotion(x, moved); });
+  solver_.SetBodyBins([this]() { return BodyBins(); });
+  solver_.SetBodyTurn([this](double &coh) { return BodyTurn(coh); });
   solver_.SetInImage([this](int cam, V3 d) {
     std::lock_guard<std::mutex> g(net_);
     return have_optics_ && optics_.InImage(cam, d, 8.0);
@@ -3027,6 +3117,70 @@ double Sync::BodyDist(const X4 &x) {
   std::vector<double> v;
   for (auto &kv : nearest) v.push_back(kv.second);
   return Median(v);
+}
+
+// The worn or held devices and the head at 0.1 s moments since the last pose break, the devices in the reference frame
+// (Tick's thread: frame_ is stable here).
+std::vector<BodyBin> Sync::BodyBins() {
+  std::vector<BodyS> b;
+  {
+    std::lock_guard<std::mutex> g(body_m_);
+    b.assign(body_.begin(), body_.end());
+  }
+  M3 C;
+  V3 tc;
+  frame_.Rotation(C, tc);
+  std::map<long long, BodyBin> per;  // 0.1 s moments
+  for (const BodyS &e : b) {
+    M3 R;
+    V3 h;
+    if (!poses_.At(e.t, R, h)) continue;
+    auto it = per.find((long long)std::floor(e.t * 10));
+    if (it == per.end()) it = per.emplace((long long)std::floor(e.t * 10), BodyBin{h, {}}).first;
+    it->second.dev.push_back(C * e.p + tc);
+  }
+  std::vector<BodyBin> out;
+  out.reserve(per.size());
+  for (auto &kv : per) out.push_back(std::move(kv.second));
+  return out;
+}
+
+// The turn (rad) taking the devices' steps onto the head's over the same times, and how consistently (0-1): a fit
+// turned by e from the true one turns their steps by e against the head's, so this yaw is the fit's, not a correlation.
+double Sync::BodyTurn(double &coh) {
+  std::vector<BodyS> b;
+  {
+    std::lock_guard<std::mutex> g(body_m_);
+    b.assign(body_.begin(), body_.end());
+  }
+  coh = 0;
+  M3 C;
+  V3 tc;
+  frame_.Rotation(C, tc);
+  std::map<int, std::vector<const BodyS *>> per;
+  for (const BodyS &e : b) per[e.dev].push_back(&e);
+  double sn = 0, cs = 0, mag = 0, path = 0;
+  int n = 0;
+  for (auto &kv : per) {  // each device's 0.3 s steps against the head's
+    const std::vector<const BodyS *> &v = kv.second;
+    for (size_t i = 0, j = 0; i < v.size(); i = j) {
+      for (j = i + 1; j < v.size() && v[j]->t - v[i]->t < 0.25; j++) {}
+      if (j >= v.size()) break;
+      if (v[j]->t - v[i]->t > 0.5) continue;
+      M3 R;
+      V3 h0, h1;
+      if (!poses_.At(v[i]->t, R, h0) || !poses_.At(v[j]->t, R, h1)) continue;
+      V3 a = C * (v[j]->p - v[i]->p), h = h1 - h0;  // Ry(yaw) a ~ h
+      sn += a.z * h.x - a.x * h.z;
+      cs += a.z * h.z + a.x * h.x;
+      mag += std::hypot(a.x, a.z) * std::hypot(h.x, h.z);
+      path += std::hypot(h.x, h.z);
+      n++;
+    }
+  }
+  if (n < 40 || !(mag > 0) || path / per.size() < kBodyPath) return NAN;
+  coh = std::hypot(sn, cs) / mag;
+  return std::atan2(sn, cs);
 }
 
 // How the worn or held lighthouse devices' horizontal motion follows the head's, were x the alignment: the
@@ -3489,6 +3643,11 @@ Transform Sync::Tick(double now) {
       double gap, dy;
       poses_.brk_jump(gap, dy);
       solver_.PoseBreak(poses_.brk_t(), gap < kBrkJumpGap ? dy : NAN);
+      {
+        // the devices' places before it go with the head's older space
+        std::lock_guard<std::mutex> g(body_m_);
+        while (!body_.empty() && body_.front().t < poses_.brk_t()) body_.pop_front();
+      }
       log_("HMD pose break (" + poses_.brk_what() + "): older sightings dropped, acquiring");
     }
     std::map<std::string, std::pair<V3, M3>> raw;
@@ -3708,8 +3867,13 @@ Transform Sync::Tick(double now) {
     X4 dx = {Wrap(x[0] - applied_[0]), x[1] - applied_[1], x[2] - applied_[2], x[3] - applied_[3]};
     V3 at{applied_[1], applied_[2], applied_[3]};
     double d = norm(Ry(dx[0]) * (h - at) + at + V3{dx[1], dx[2], dx[3]} - h);
-    if (d > kJumpApply) applied_ = x;
-    else if (d > 1e-6) {
+    if (d > kJumpApply) {
+      double jy = Wrap(x[0] - applied_[0]) * kDeg;
+      if (std::fabs(jy) > 30)
+        log_(Fmt("offset jumps: yaw %+.1f -> %+.1f deg (%+.0f), %.2f m at the head", applied_[0] * kDeg, x[0] * kDeg,
+                 jy, d));
+      applied_ = x;
+    } else if (d > 1e-6) {
       double s = std::min(1.0, (kSlewStill + kSlewTurn * w + kSlewWalk * v) * 0.05 / d);
       for (int i = 0; i < 4; i++) applied_[i] += dx[i] * s;
     }
